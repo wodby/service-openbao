@@ -1,0 +1,248 @@
+name: openbao
+title: OpenBao
+guidance: GUIDANCE.md
+icon: openbao
+type: service
+# One OpenBao server on one volume with integrated (Raft) storage.
+scalable: false
+
+labels:
+- openbao
+- vault
+- secrets
+
+options:
+- version: '2.7'
+  tag: '2.7.3'
+  default: true
+
+endpoints:
+- name: openbao
+  ports:
+  - name: http
+    number: 8200
+    protocol: http
+    main: true
+    routeDefaults:
+      https_redirect: 'true'
+
+tokens:
+# Unseals OpenBao on every start (static seal). It encrypts the root key that
+# protects all stored data: if it changes, OpenBao stays sealed and the data
+# can't be read.
+- name: seal_key
+  generate:
+    regex: '[0-9a-f]{64}'
+
+settings:
+- name: admin-password
+  title: Admin password
+  description: Password of the admin user, at least 16 characters. Used only
+    when the first deployment initializes OpenBao; change it in OpenBao
+    afterwards.
+  required: true
+  secret: true
+  var: BAO_ADMIN_PASSWORD
+  validation:
+    minLength: 16
+
+env:
+- name: BAO_STATIC_SEAL_KEY
+  value: '{{seal_key}}'
+  secret: true
+# The bao CLI in the container talks to the local server.
+- name: BAO_ADDR
+  value: http://127.0.0.1:8200
+# The image's entrypoint would otherwise try to change the owner of its
+# directories; the container already runs as the openbao user.
+- name: SKIP_CHOWN
+  value: 'true'
+
+volumes:
+- name: data
+  title: OpenBao data
+  size: 5
+  helm:
+    labels: persistence.labels
+    values:
+    - name: persistence.enabled
+      value: true
+    - name: persistence.existingClaim
+      value: '{{volumes.data.claim}}'
+    - name: persistence.size
+      value: '{{volumes.data.size}}Gi'
+
+configs:
+- name: config
+  title: OpenBao server configuration
+  # The initialize blocks run once, when the first start initializes OpenBao.
+  # They never run again, so editing them later changes nothing.
+  configContent: |
+    ui            = true
+    disable_mlock = true
+    api_addr      = "http://127.0.0.1:8200"
+    cluster_addr  = "https://127.0.0.1:8201"
+
+    # TLS ends at the Wodby route; inside the cluster OpenBao speaks plain HTTP.
+    listener "tcp" {
+      address         = "0.0.0.0:8200"
+      cluster_address = "127.0.0.1:8201"
+      tls_disable     = true
+    }
+
+    storage "raft" {
+      path    = "/openbao/data"
+      node_id = "openbao"
+    }
+
+    # Unseals OpenBao on start with the key Wodby generated (token seal_key).
+    seal "static" {
+      current_key_id = "wodby"
+      current_key    = "env://BAO_STATIC_SEAL_KEY"
+    }
+
+    audit "file" "stdout" {
+      description = "Audit log in the container output."
+      options {
+        file_path = "stdout"
+      }
+    }
+
+    initialize "admin" {
+      request "admin-policy" {
+        operation = "update"
+        path      = "sys/policies/acl/admin"
+        data = {
+          policy = <<-EOT
+            path "*" {
+              capabilities = ["create", "read", "update", "patch", "delete", "list", "sudo"]
+            }
+          EOT
+        }
+      }
+      request "enable-userpass" {
+        operation = "update"
+        path      = "sys/auth/userpass"
+        data = {
+          type = "userpass"
+        }
+      }
+      request "admin-user" {
+        operation = "update"
+        path      = "auth/userpass/users/admin"
+        data = {
+          password = {
+            eval_type       = "string"
+            eval_source     = "env"
+            env_var         = "BAO_ADMIN_PASSWORD"
+            require_present = true
+          }
+          token_policies = ["admin"]
+        }
+      }
+    }
+
+    initialize "secrets" {
+      request "enable-kv" {
+        operation = "update"
+        path      = "sys/mounts/secret"
+        data = {
+          type = "kv"
+          options = {
+            version = "2"
+          }
+        }
+      }
+    }
+  filepath: /openbao/config/wodby.hcl
+
+helm:
+  name: wodby
+  source: oci://registry-1.docker.io/wodby/stateful
+  chart: oci://registry-1.docker.io/wodby/stateful
+  version: 0.4.0
+  valueMappings:
+    replicas: replicaCount
+    nameOverride: nameOverride
+    fullnameOverride: fullnameOverride
+    serviceAccountName: serviceAccount.name
+    serviceAccountCreate: serviceAccount.create
+    strategy: updateStrategy
+    minReady: minReadySeconds
+    shutdownGracePeriod: terminationGracePeriodSeconds
+  values:
+  - name: containerName
+    value: openbao
+  # The image starts a development server by default.
+  - name: args
+    value:
+    - server
+  - name: containerPorts
+    value:
+    - name: http
+      containerPort: 8200
+      protocol: TCP
+  - name: headlessService.enabled
+    value: false
+  - name: persistence.mountPath
+    value: /openbao/data
+  - name: podSecurityContext
+    value:
+      fsGroup: 1000
+      fsGroupChangePolicy: OnRootMismatch
+  - name: securityContext
+    value:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      runAsUser: 100
+      runAsGroup: 1000
+  # sys/health answers 200 only when OpenBao is initialized and unsealed.
+  - name: startupProbe
+    value:
+      httpGet:
+        path: /v1/sys/health
+        port: http
+      failureThreshold: 60
+      periodSeconds: 5
+  - name: readinessProbe
+    value:
+      httpGet:
+        path: /v1/sys/health
+        port: http
+      periodSeconds: 10
+      timeoutSeconds: 5
+  # A sealed server isn't fixed by a restart, so liveness checks only that the
+  # server answers.
+  - name: livenessProbe
+    value:
+      httpGet:
+        path: /v1/sys/health?sealedcode=200&uninitcode=200
+        port: http
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+workloads:
+- name: main
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: '{{helm.release}}'
+  kind: statefulset
+  primary: true
+  helm:
+    labels: podLabels
+    annotations: podAnnotations
+    volumes: extraVolumes
+  containers:
+  - name: openbao
+    image: openbao/openbao
+    resources:
+      request:
+        cpu: 20
+        memory: 64
+      limit:
+        memory: 512
+    helm:
+      resources: resources
+      env: envVars
+      mounts: extraVolumeMounts
