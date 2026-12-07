@@ -14,6 +14,7 @@ labels:
 options:
 - version: '2.7'
   tag: '2.7.3'
+  digest: sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
   default: true
 
 endpoints:
@@ -37,9 +38,7 @@ tokens:
 settings:
 - name: admin-password
   title: Admin password
-  description: Password of the admin user, at least 16 characters. Used only
-    when the first deployment initializes OpenBao; change it in OpenBao
-    afterwards.
+  description: Password of the admin user, at least 16 characters. Used only when the first deployment initializes OpenBao; change it in OpenBao afterwards.
   required: true
   secret: true
   var: BAO_ADMIN_PASSWORD
